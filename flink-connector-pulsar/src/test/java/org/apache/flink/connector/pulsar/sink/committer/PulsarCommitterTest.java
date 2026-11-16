@@ -24,10 +24,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.pulsar.sink.config.SinkConfiguration;
 import org.apache.flink.util.FlinkRuntimeException;
 
-import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
-import org.apache.pulsar.client.admin.Topics;
-import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClient;
@@ -50,15 +47,14 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_ADMIN_URL;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_SERVICE_URL;
 import static org.apache.flink.connector.pulsar.sink.PulsarSinkOptions.PULSAR_MAX_RECOMMIT_TIMES;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_ABORTED;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_UNCOMMITTED;
+import static org.apache.flink.connector.pulsar.sink.committer.PulsarTransactionAdmin.TransactionState.ABORTED;
+import static org.apache.flink.connector.pulsar.sink.committer.PulsarTransactionAdmin.TransactionState.COMMITTED;
+import static org.apache.flink.connector.pulsar.sink.committer.PulsarTransactionAdmin.TransactionState.UNCOMMITTED;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -77,25 +73,20 @@ class PulsarCommitterTest {
     private static final TxnID TXN_ID = new TxnID(1L, 2L);
     private static final MessageIdPojo MESSAGE_ID = new MessageIdPojo(10L, 20L, 1, 0, -1);
 
-    private PulsarAdmin pulsarAdmin;
-    private Topics topics;
+    private PulsarTransactionAdmin pulsarAdmin;
     private TransactionCoordinatorClient coordinatorClient;
 
     @BeforeEach
     void setUp() throws Exception {
-        pulsarAdmin = mock(PulsarAdmin.class);
-        topics = mock(Topics.class);
+        pulsarAdmin = mock(PulsarTransactionAdmin.class);
         coordinatorClient = mock(TransactionCoordinatorClient.class);
-        when(pulsarAdmin.topics()).thenReturn(topics);
     }
 
     @Test
     void commitsUncommittedTransaction() throws Exception {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> message = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(message));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
 
         committer.commit(Collections.singletonList(request));
 
@@ -107,9 +98,7 @@ class PulsarCommitterTest {
     void marksCommittedTransactionAsAlreadyCommitted() throws Exception {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> message = messageWithProperty("other", "value");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(message));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
 
         committer.commit(Collections.singletonList(request));
 
@@ -121,9 +110,7 @@ class PulsarCommitterTest {
     void failsAbortedTransaction() throws Exception {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> message = messageWithProperty(TXN_ABORTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(message));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(ABORTED);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
                 .isInstanceOf(FlinkRuntimeException.class)
@@ -137,7 +124,7 @@ class PulsarCommitterTest {
     void retriesWhenAdminCannotQueryMessage() throws Exception {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> request = request();
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
                 .thenThrow(new PulsarAdminException("unavailable"));
 
         committer.commit(Collections.singletonList(request));
@@ -152,9 +139,7 @@ class PulsarCommitterTest {
         PulsarCommitter committer = committer(2);
         CommitRequest<PulsarCommittable> request = request();
         when(request.getNumberOfRetries()).thenReturn(retries);
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
@@ -171,11 +156,7 @@ class PulsarCommitterTest {
             TransactionCoordinatorClientException failure) throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        Message<byte[]> aborted = messageWithProperty(TXN_ABORTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(
-                        Collections.singletonList(uncommitted), Collections.singletonList(aborted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED, ABORTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
@@ -189,7 +170,7 @@ class PulsarCommitterTest {
         verify(request, never()).signalFailedWithKnownReason(any());
         verify(request, never()).signalAlreadyCommitted();
         verify(request, times(1)).retryLater();
-        verify(topics, times(2)).getMessagesById(TOPIC, 10L, 20L);
+        verify(pulsarAdmin, times(2)).getTransactionState(TOPIC, 10L, 20L);
         verify(coordinatorClient, times(1)).commit(TXN_ID);
     }
 
@@ -199,12 +180,7 @@ class PulsarCommitterTest {
             throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        Message<byte[]> committed = messageWithProperty("other", "value");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(
-                        Collections.singletonList(uncommitted),
-                        Collections.singletonList(committed));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED, COMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
@@ -218,7 +194,7 @@ class PulsarCommitterTest {
         verify(request, times(1)).retryLater();
         verify(request, never()).signalFailedWithKnownReason(any());
         verify(request, never()).signalFailedWithUnknownReason(any());
-        verify(topics, times(2)).getMessagesById(TOPIC, 10L, 20L);
+        verify(pulsarAdmin, times(2)).getTransactionState(TOPIC, 10L, 20L);
         verify(coordinatorClient, times(1)).commit(TXN_ID);
     }
 
@@ -228,9 +204,7 @@ class PulsarCommitterTest {
             TransactionCoordinatorClientException failure) throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).doNothing().when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
@@ -241,7 +215,7 @@ class PulsarCommitterTest {
         verify(request, never()).signalAlreadyCommitted();
         verify(request, never()).signalFailedWithKnownReason(any());
         verify(request, never()).signalFailedWithUnknownReason(any());
-        verify(topics, times(2)).getMessagesById(TOPIC, 10L, 20L);
+        verify(pulsarAdmin, times(2)).getTransactionState(TOPIC, 10L, 20L);
         verify(coordinatorClient, times(2)).commit(TXN_ID);
     }
 
@@ -253,9 +227,7 @@ class PulsarCommitterTest {
         PulsarCommitter committer = committer(maxRetries);
         CommitRequest<PulsarCommittable> request = request();
         when(request.getNumberOfRetries()).thenReturn(retries);
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
@@ -267,7 +239,7 @@ class PulsarCommitterTest {
         verify(request, never()).retryLater();
         verify(request, never()).signalAlreadyCommitted();
         verify(request, never()).signalFailedWithKnownReason(any());
-        verify(topics).getMessagesById(TOPIC, 10L, 20L);
+        verify(pulsarAdmin).getTransactionState(TOPIC, 10L, 20L);
     }
 
     @ParameterizedTest
@@ -276,9 +248,8 @@ class PulsarCommitterTest {
             throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted))
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
+                .thenReturn(UNCOMMITTED)
                 .thenThrow(new PulsarAdminException("unavailable"));
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -296,13 +267,15 @@ class PulsarCommitterTest {
 
     @ParameterizedTest
     @MethodSource("transactionStateErrors")
-    void failsWhenMessagesExpireBeforeReverification(TransactionCoordinatorClientException failure)
-            throws Exception {
+    void failsWhenMessageIsNotFoundDuringReverification(
+            TransactionCoordinatorClientException failure) throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted), Collections.emptyList());
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
+                .thenReturn(UNCOMMITTED)
+                .thenThrow(
+                        new PulsarAdminException.NotFoundException(
+                                null, "Message id not found", 404));
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
@@ -310,7 +283,7 @@ class PulsarCommitterTest {
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
                 .isInstanceOf(FlinkRuntimeException.class)
-                .hasMessageContaining("have expired");
+                .hasCauseInstanceOf(PulsarAdminException.NotFoundException.class);
         verify(request, times(1)).retryLater();
         verify(request, never()).signalAlreadyCommitted();
         verify(request, never()).signalFailedWithKnownReason(any());
@@ -336,16 +309,14 @@ class PulsarCommitterTest {
             verify(request, never()).signalFailedWithKnownReason(any());
         }
         verify(request, never()).retryLater();
-        verify(topics, never()).getMessagesById(any(), anyLong(), anyLong());
+        verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
     }
 
     @Test
     void boundsRetriesForOtherCurrentTransactionCoordinatorErrors() throws Exception {
         PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         TransactionCoordinatorClientException failure =
                 new TransactionCoordinatorClientException("temporarily unavailable");
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
@@ -366,9 +337,7 @@ class PulsarCommitterTest {
     void failsNonRetryableCurrentTransactionErrors(Exception failure) throws Exception {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> request = request();
-        Message<byte[]> uncommitted = messageWithProperty(TXN_UNCOMMITTED, "true");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(uncommitted));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
@@ -391,7 +360,7 @@ class PulsarCommitterTest {
 
         verify(coordinatorClient).commit(TXN_ID);
         verify(coordinatorClient).commit(new TxnID(3L, 4L));
-        verify(topics, never()).getMessagesById(any(), anyLong(), anyLong());
+        verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
     }
 
     @Test
@@ -406,12 +375,8 @@ class PulsarCommitterTest {
                                 secondTxnId,
                                 Collections.singletonMap(TOPIC, secondMessageId),
                                 PulsarCommittableSerializer.CURRENT_VERSION));
-        Message<byte[]> firstMessage = messageWithProperty("other", "value");
-        Message<byte[]> secondMessage = messageWithProperty("other", "value");
-        when(topics.getMessagesById(TOPIC, 10L, 20L))
-                .thenReturn(Collections.singletonList(firstMessage));
-        when(topics.getMessagesById(TOPIC, 11L, 21L))
-                .thenReturn(Collections.singletonList(secondMessage));
+        when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
+        when(pulsarAdmin.getTransactionState(TOPIC, 11L, 21L)).thenReturn(COMMITTED);
 
         committer.commit(Arrays.asList(first, second));
 
@@ -430,7 +395,7 @@ class PulsarCommitterTest {
         committer.commit(Collections.singletonList(request));
 
         verify(coordinatorClient).commit(TXN_ID);
-        verify(topics, never()).getMessagesById(any(), anyLong(), anyLong());
+        verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
     }
 
     @ParameterizedTest
@@ -445,7 +410,7 @@ class PulsarCommitterTest {
 
         verify(request).signalFailedWithUnknownReason(failure);
         verify(request, never()).signalAlreadyCommitted();
-        verify(topics, never()).getMessagesById(any(), anyLong(), anyLong());
+        verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
     }
 
     @ParameterizedTest
@@ -461,7 +426,7 @@ class PulsarCommitterTest {
 
         verify(request).retryLater();
         verify(request, never()).signalAlreadyCommitted();
-        verify(topics, never()).getMessagesById(any(), anyLong(), anyLong());
+        verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
     }
 
     @Test
@@ -591,15 +556,6 @@ class PulsarCommitterTest {
         when(request.getCommittable()).thenReturn(committable);
         when(request.getNumberOfRetries()).thenReturn(0);
         return request;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Message<byte[]> messageWithProperty(String key, String value) {
-        Message<byte[]> message = mock(Message.class);
-        Map<String, String> properties = new HashMap<>();
-        properties.put(key, value);
-        when(message.getProperties()).thenReturn(properties);
-        return message;
     }
 
     private static void setField(PulsarCommitter committer, String fieldName, Object value)

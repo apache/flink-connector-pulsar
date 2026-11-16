@@ -22,7 +22,7 @@ import org.apache.flink.annotation.Internal;
 import org.apache.flink.configuration.ConfigOption;
 
 import org.apache.pulsar.client.admin.PulsarAdmin;
-import org.apache.pulsar.client.admin.PulsarAdminBuilder;
+import org.apache.pulsar.client.admin.internal.PulsarAdminBuilderImpl;
 import org.apache.pulsar.client.api.Authentication;
 import org.apache.pulsar.client.api.AuthenticationFactory;
 import org.apache.pulsar.client.api.ClientBuilder;
@@ -193,7 +193,13 @@ public final class PulsarClientFactory {
      */
     public static PulsarAdmin createAdmin(PulsarConfiguration configuration)
             throws PulsarClientException {
-        PulsarAdminBuilder builder = PulsarAdmin.builder();
+        return createAdminBuilder(configuration).build();
+    }
+
+    /** Configure the transport shared by the admin client and the sink's transaction lookups. */
+    public static PulsarAdminBuilderImpl createAdminBuilder(PulsarConfiguration configuration)
+            throws PulsarClientException {
+        PulsarAdminBuilderImpl builder = new PulsarAdminBuilderImpl();
         // Create the authentication instance for the Pulsar client.
         builder.authentication(createAuthentication(configuration));
 
@@ -224,7 +230,7 @@ public final class PulsarClientFactory {
         configuration.useOption(
                 PULSAR_AUTO_CERT_REFRESH_TIME, v -> builder.autoCertRefreshTime(v, MILLISECONDS));
 
-        return builder.build();
+        return builder;
     }
 
     /**

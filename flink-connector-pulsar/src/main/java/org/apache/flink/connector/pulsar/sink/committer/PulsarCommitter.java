@@ -23,12 +23,11 @@ import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.api.connector.sink2.CommitterInitContext;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.pulsar.sink.PulsarSink;
+import org.apache.flink.connector.pulsar.sink.committer.PulsarTransactionAdmin.TransactionState;
 import org.apache.flink.connector.pulsar.sink.config.SinkConfiguration;
 import org.apache.flink.util.FlinkRuntimeException;
 
-import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
-import org.apache.pulsar.client.api.Message;
 import org.apache.pulsar.client.api.PulsarClient;
 import org.apache.pulsar.client.api.PulsarClientException;
 import org.apache.pulsar.client.api.transaction.TransactionCoordinatorClient;
@@ -45,15 +44,11 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collection;
-import java.util.List;
 import java.util.Map;
 
-import static org.apache.flink.connector.pulsar.common.config.PulsarClientFactory.createAdmin;
 import static org.apache.flink.connector.pulsar.common.config.PulsarClientFactory.createClient;
 import static org.apache.flink.connector.pulsar.common.utils.PulsarTransactionUtils.getTcClient;
 import static org.apache.flink.util.Preconditions.checkNotNull;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_ABORTED;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_UNCOMMITTED;
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN;
 
 /**
@@ -68,7 +63,7 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     private final SinkConfiguration sinkConfiguration;
 
     private PulsarClient pulsarClient;
-    private PulsarAdmin pulsarAdmin;
+    private PulsarTransactionAdmin pulsarAdmin;
     private TransactionCoordinatorClient coordinatorClient;
 
     public PulsarCommitter(
@@ -116,7 +111,7 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             return;
         }
 
-        int failedQueries = 0;
+        PulsarAdminException lastQueryFailure = null;
         for (Map.Entry<String, MessageIdPojo> entry : latestMessages.entrySet()) {
             String topic = entry.getKey();
             MessageIdPojo messageId = entry.getValue();
@@ -126,27 +121,18 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                             ? topic
                             : topicName.getPartition(messageId.getPartitionIndex()).toString();
 
-            final List<Message<byte[]>> messages;
+            final TransactionState state;
             try {
-                messages =
-                        pulsarAdmin
-                                .topics()
-                                .getMessagesById(
-                                        messageTopic,
-                                        messageId.getLedgerId(),
-                                        messageId.getEntryId());
+                state =
+                        pulsarAdmin.getTransactionState(
+                                messageTopic, messageId.getLedgerId(), messageId.getEntryId());
             } catch (PulsarAdminException e) {
-                failedQueries++;
+                lastQueryFailure = e;
                 LOG.warn("Failed to query message {} on topic {}.", messageId, messageTopic, e);
                 continue;
             }
 
-            if (messages == null || messages.isEmpty()) {
-                continue;
-            }
-
-            Map<String, String> properties = messages.get(0).getProperties();
-            if ("true".equalsIgnoreCase(properties.get(TXN_ABORTED))) {
+            if (state == TransactionState.ABORTED) {
                 String message =
                         String.format(
                                 "Transaction %s was aborted; messages: %s", txnID, latestMessages);
@@ -154,7 +140,7 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                 throw new FlinkRuntimeException(message);
             }
 
-            if ("true".equalsIgnoreCase(properties.get(TXN_UNCOMMITTED))) {
+            if (state == TransactionState.UNCOMMITTED) {
                 try {
                     client.commit(txnID);
                 } catch (Exception e) {
@@ -167,25 +153,16 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             return;
         }
 
-        if (failedQueries > 0) {
-            int maxRecommitTimes = sinkConfiguration.getMaxRecommitTimes();
-            if (request.getNumberOfRetries() < maxRecommitTimes) {
-                request.retryLater();
-            } else {
-                String message =
-                        String.format(
-                                "Unable to query messages for transaction %s after %d retries: %s",
-                                txnID, maxRecommitTimes, latestMessages);
-                throw new FlinkRuntimeException(message);
-            }
-            return;
+        int maxRecommitTimes = sinkConfiguration.getMaxRecommitTimes();
+        if (request.getNumberOfRetries() < maxRecommitTimes) {
+            request.retryLater();
+        } else {
+            throw new FlinkRuntimeException(
+                    String.format(
+                            "Unable to query messages for transaction %s after %d retries: %s",
+                            txnID, maxRecommitTimes, latestMessages),
+                    lastQueryFailure);
         }
-
-        String message =
-                String.format(
-                        "All messages for transaction %s have expired: %s", txnID, latestMessages);
-        LOG.warn(message);
-        throw new FlinkRuntimeException(message);
     }
 
     private void handleCurrentTransactionError(
@@ -287,9 +264,9 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             throws PulsarClientException {
         if (coordinatorClient == null) {
             PulsarClient client = createClient(sinkConfiguration);
-            PulsarAdmin admin = null;
+            PulsarTransactionAdmin admin = null;
             try {
-                admin = createAdmin(sinkConfiguration);
+                admin = new PulsarTransactionAdmin(sinkConfiguration);
                 TransactionCoordinatorClient coordinator = getTcClient(client);
 
                 this.pulsarClient = client;
