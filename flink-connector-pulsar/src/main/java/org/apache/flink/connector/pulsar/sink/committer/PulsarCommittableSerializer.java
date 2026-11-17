@@ -145,7 +145,8 @@ public class PulsarCommittableSerializer implements SimpleVersionedSerializer<Pu
             if (in.available() != 0) {
                 throw new IOException("Trailing bytes in Pulsar committable state");
             }
-            return new PulsarCommittable(txnID, messages, committableVersion);
+            return new PulsarCommittable(
+                    txnID, messages, committableVersion, PulsarCommittable.FROM_CHECKPOINT);
         }
     }
 

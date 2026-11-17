@@ -620,6 +620,12 @@ stream.sink_to(pulsar_sink)
 使用 `DeliveryGuarantee.EXACTLY_ONCE` 时，还必须通过 `setAdminUrl(String)` 配置 Pulsar HTTP 管理地址，
 用于校验事务状态。对于 `NONE` 和 `AT_LEAST_ONCE`，该配置为可选项。
 
+Sink 直接向事务协调器提交新写入的事务，成功时无需访问 Admin HTTP 接口。如果提交结果不确定，
+或者 Sink 正在恢复带有消息 ID 的事务，Sink 会查询 broker 版本。对于 4.0.x 系列中的 4.0.14
+及以上版本，以及 4.2.5 及更高版本，Sink 在重试提交前会先查事务状态。已提交的事务会跳过，
+已中止的事务会使任务失败。其他旧版本（包括 4.1.x）沿用事务协调器原有的重试逻辑。
+查询失败时，Sink 最多重试 `pulsar.sink.maxRecommitTimes` 次。
+
 在创建 `PulsarSink` 时，建议使用 `setProducerName(String)` 来指定 `PulsarSink` 内部使用的 Pulsar 生产者名称。这样方便在数据监控页面找到对应的生产者监控指标。
 
 ### 指定写入的 Topic 或者 Topic 分区

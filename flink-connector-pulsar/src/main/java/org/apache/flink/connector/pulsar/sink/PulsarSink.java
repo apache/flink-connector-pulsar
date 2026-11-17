@@ -31,6 +31,7 @@ import org.apache.flink.connector.pulsar.common.crypto.PulsarCrypto;
 import org.apache.flink.connector.pulsar.sink.committer.PulsarCommittable;
 import org.apache.flink.connector.pulsar.sink.committer.PulsarCommittableSerializer;
 import org.apache.flink.connector.pulsar.sink.committer.PulsarCommitter;
+import org.apache.flink.connector.pulsar.sink.committer.PulsarWriterResultSerializer;
 import org.apache.flink.connector.pulsar.sink.config.SinkConfiguration;
 import org.apache.flink.connector.pulsar.sink.writer.PulsarWriter;
 import org.apache.flink.connector.pulsar.sink.writer.delayer.MessageDelayer;
@@ -41,6 +42,9 @@ import org.apache.flink.connector.pulsar.sink.writer.router.TopicRoutingMode;
 import org.apache.flink.connector.pulsar.sink.writer.serializer.PulsarSerializationSchema;
 import org.apache.flink.connector.pulsar.sink.writer.topic.MetadataListener;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.flink.streaming.api.connector.sink2.CommittableMessage;
+import org.apache.flink.streaming.api.connector.sink2.SupportsPreCommitTopology;
+import org.apache.flink.streaming.api.datastream.DataStream;
 
 import org.apache.pulsar.client.api.PulsarClientException;
 
@@ -76,7 +80,8 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
  *   <li>{@link DeliveryGuarantee#EXACTLY_ONCE}: In this mode the PulsarSink will write all messages
  *       in a Pulsar transaction that will be committed to Pulsar on a checkpoint. Thus, no
  *       duplicates will be seen in case of a Flink restart. This mode requires an admin URL for
- *       transaction-state verification. However, this delays record writing effectively until a
+ *       transaction-state verification during recovery or after an uncertain commit. Pulsar makes
+ *       the records visible once the transaction is committed. This delays visibility until a
  *       checkpoint is written, so adjust the checkpoint duration accordingly. Additionally, it is
  *       highly recommended to tweak Pulsar transaction timeout (link) >> maximum checkpoint
  *       duration + maximum restart duration or data loss may happen when Pulsar expires an
@@ -88,7 +93,10 @@ import static org.apache.flink.util.Preconditions.checkNotNull;
  * @param <IN> The input type of the sink.
  */
 @PublicEvolving
-public class PulsarSink<IN> implements Sink<IN>, SupportsCommitter<PulsarCommittable> {
+public class PulsarSink<IN>
+        implements Sink<IN>,
+                SupportsCommitter<PulsarCommittable>,
+                SupportsPreCommitTopology<PulsarCommittable, PulsarCommittable> {
     private static final long serialVersionUID = 4416714587951282119L;
 
     private final SinkConfiguration sinkConfiguration;
@@ -159,5 +167,19 @@ public class PulsarSink<IN> implements Sink<IN>, SupportsCommitter<PulsarCommitt
     @Override
     public SimpleVersionedSerializer<PulsarCommittable> getCommittableSerializer() {
         return new PulsarCommittableSerializer();
+    }
+
+    @Internal
+    @Override
+    public SimpleVersionedSerializer<PulsarCommittable> getWriteResultSerializer() {
+        return new PulsarWriterResultSerializer();
+    }
+
+    @Internal
+    @Override
+    public DataStream<CommittableMessage<PulsarCommittable>> addPreCommitTopology(
+            DataStream<CommittableMessage<PulsarCommittable>> committables) {
+        // Keep the writer's restore point on the stream to the committer, including network edges.
+        return committables;
     }
 }

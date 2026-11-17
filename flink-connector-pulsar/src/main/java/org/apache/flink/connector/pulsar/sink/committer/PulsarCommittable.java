@@ -29,6 +29,9 @@ import java.util.Objects;
 @Internal
 public class PulsarCommittable {
 
+    public static final long NO_RESTORED_CHECKPOINT = -1;
+    static final long FROM_CHECKPOINT = Long.MIN_VALUE;
+
     /** The transaction id. */
     private final TxnID txnID;
 
@@ -37,11 +40,27 @@ public class PulsarCommittable {
     /** The originating version, preserved by the serializer through the placeholder field. */
     private final transient int version;
 
+    // Only writer output carries the writer's restore point. Checkpoint state omits it.
+    private final transient long writerRestoredCheckpointId;
+
     public PulsarCommittable(
             TxnID txnID, Map<String, MessageIdPojo> latestPublishedMessages, int version) {
+        this(txnID, latestPublishedMessages, version, NO_RESTORED_CHECKPOINT);
+    }
+
+    public PulsarCommittable(
+            TxnID txnID,
+            Map<String, MessageIdPojo> latestPublishedMessages,
+            int version,
+            long writerRestoredCheckpointId) {
         this.txnID = txnID;
         this.latestPublishedMessages = latestPublishedMessages;
         this.version = version;
+        this.writerRestoredCheckpointId = writerRestoredCheckpointId;
+    }
+
+    long getWriterRestoredCheckpointId() {
+        return writerRestoredCheckpointId;
     }
 
     public TxnID getTxnID() {

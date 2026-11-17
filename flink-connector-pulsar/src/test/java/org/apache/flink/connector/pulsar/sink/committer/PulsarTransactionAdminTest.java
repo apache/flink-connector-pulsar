@@ -33,16 +33,20 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_ADMIN_URL;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_AUTH_PARAMS;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_AUTH_PLUGIN_CLASS_NAME;
 import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_ABORTED;
+import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_CONSUMABLE;
 import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_UNCOMMITTED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Exercises the authenticated ledger-entry request against a local HTTP endpoint. */
+/**
+ * Exercises the broker version and authenticated ledger-entry requests against a local endpoint.
+ */
 class PulsarTransactionAdminTest {
 
     private static final String TOPIC = "persistent://tenant/ns/topic-partition-1";
@@ -75,30 +79,84 @@ class PulsarTransactionAdminTest {
     }
 
     @ParameterizedTest
+    @CsvSource({
+        "3.0.0,false",
+        "4.0.9,false",
+        "4.0.13,false",
+        "4.0.14-rc1,false",
+        "4.0.14,true",
+        "4.0.15,true",
+        "4.1.3,false",
+        "4.2.4,false",
+        "4.2.5-SNAPSHOT,false",
+        "4.2.5,true",
+        "4.2.10,true",
+        "4.0.14.1,true",
+        "4.2.5+build.1,true",
+        "5.0.0,true"
+    })
+    void detectsBrokerSupport(String version, boolean expected) throws Exception {
+        respondWithVersion(version);
+        assertThat(admin.supportsTransactionState()).isEqualTo(expected);
+    }
+
+    @Test
+    void rejectsUnrecognizedBrokerVersion() {
+        respondWithVersion("unknown");
+        assertThatThrownBy(admin::supportsTransactionState)
+                .isInstanceOf(PulsarAdminException.class)
+                .hasMessageContaining("unknown");
+    }
+
+    private void respondWithVersion(String version) {
+        server.createContext(
+                "/admin/v2/brokers/version",
+                exchange -> {
+                    try {
+                        byte[] body = version.getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(200, body.length);
+                        exchange.getResponseBody().write(body);
+                    } finally {
+                        exchange.close();
+                    }
+                });
+    }
+
+    @ParameterizedTest
     @CsvSource({"false,true,UNCOMMITTED", "true,false,ABORTED", "false,false,COMMITTED"})
     void usesOnlyBrokerHeaders(String aborted, String uncommitted, TransactionState expected)
             throws Exception {
-        respond(200, aborted, uncommitted);
+        respond(200, aborted, uncommitted, "false");
         assertThat(admin.getTransactionState(TOPIC, 10, 20)).isEqualTo(expected);
     }
 
     @ParameterizedTest
     @CsvSource({",false", "false,", "invalid,false", "false,'true,false'"})
     void rejectsMissingOrInvalidStateHeaders(String aborted, String uncommitted) {
-        respond(200, aborted, uncommitted);
+        respond(200, aborted, uncommitted, "true");
         assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
                 .isInstanceOf(PulsarAdminException.class)
                 .hasMessageContaining("transaction response header");
     }
 
     @Test
+    void rejectsOldTopicOwnerHeadersDuringARollingUpgrade() throws Exception {
+        respondWithVersion("4.0.14");
+        respond(200, "false", "true", null);
+        assertThat(admin.supportsTransactionState()).isTrue();
+        assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
+                .isInstanceOf(PulsarAdminException.class)
+                .hasMessageContaining(TXN_CONSUMABLE);
+    }
+
+    @Test
     void rejectsErrorResponsesEvenWithValidHeaders() {
-        respond(404, "false", "false");
+        respond(404, "false", "false", "true");
         assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
                 .isInstanceOf(PulsarAdminException.NotFoundException.class);
     }
 
-    private void respond(int status, String aborted, String uncommitted) {
+    private void respond(int status, String aborted, String uncommitted, String consumable) {
         server.createContext(
                 "/admin/v2/persistent/tenant/ns/topic-partition-1/ledger/10/entry/20",
                 exchange -> {
@@ -114,6 +172,9 @@ class PulsarTransactionAdminTest {
                         }
                         if (uncommitted != null) {
                             headers.set(TXN_UNCOMMITTED, uncommitted);
+                        }
+                        if (consumable != null) {
+                            headers.set(TXN_CONSUMABLE, consumable);
                         }
                         headers.set(
                                 "X-Pulsar-PROPERTY",

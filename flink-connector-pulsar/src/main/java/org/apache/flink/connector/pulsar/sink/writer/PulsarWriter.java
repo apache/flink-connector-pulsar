@@ -86,6 +86,7 @@ public class PulsarWriter<IN> implements CommittingSinkWriter<IN, PulsarCommitta
     private final ProducerRegister producerRegister;
     private final MailboxExecutor mailboxExecutor;
     private final AtomicLong pendingMessages;
+    private final long restoredCheckpointId;
     private final ConcurrentHashMap<String, MessageIdAdv> latestPublishedMessages;
 
     /**
@@ -117,6 +118,10 @@ public class PulsarWriter<IN> implements CommittingSinkWriter<IN, PulsarCommitta
         this.topicRouter = checkNotNull(topicRouter);
         this.messageDelayer = checkNotNull(messageDelayer);
         checkNotNull(initContext);
+        this.restoredCheckpointId =
+                initContext
+                        .getRestoredCheckpointId()
+                        .orElse(PulsarCommittable.NO_RESTORED_CHECKPOINT);
 
         this.deliveryGuarantee = sinkConfiguration.getDeliveryGuarantee();
         this.sinkContext =
@@ -320,7 +325,10 @@ public class PulsarWriter<IN> implements CommittingSinkWriter<IN, PulsarCommitta
             latestPublishedMessages.clear();
             return Collections.singletonList(
                     new PulsarCommittable(
-                            txnID, messageIds, PulsarCommittableSerializer.CURRENT_VERSION));
+                            txnID,
+                            messageIds,
+                            PulsarCommittableSerializer.CURRENT_VERSION,
+                            restoredCheckpointId));
         } else {
             return emptyList();
         }

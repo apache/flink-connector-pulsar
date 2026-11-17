@@ -61,6 +61,7 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     private static final Logger LOG = LoggerFactory.getLogger(PulsarCommitter.class);
 
     private final SinkConfiguration sinkConfiguration;
+    private final long restoredCheckpointId;
 
     private PulsarClient pulsarClient;
     private PulsarTransactionAdmin pulsarAdmin;
@@ -69,6 +70,12 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     public PulsarCommitter(
             SinkConfiguration sinkConfiguration, CommitterInitContext committerInitContext) {
         this.sinkConfiguration = checkNotNull(sinkConfiguration);
+        this.restoredCheckpointId =
+                committerInitContext == null
+                        ? PulsarCommittable.NO_RESTORED_CHECKPOINT
+                        : committerInitContext
+                                .getRestoredCheckpointId()
+                                .orElse(PulsarCommittable.NO_RESTORED_CHECKPOINT);
     }
 
     @Override
@@ -79,38 +86,77 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             return;
         }
 
+        TransactionCoordinatorClient client = transactionCoordinatorClient();
+        // A rolling upgrade can change the reported broker version between commit batches.
+        Boolean supportsTransactionState = null;
+        PulsarAdminException versionFailure = null;
         for (CommitRequest<PulsarCommittable> request : requests) {
-            // Checkpoint state written by older connector versions does not contain message IDs,
-            // so preserve its direct-commit behavior. Current state carries message IDs and must
-            // always use them for recovery checks, including when several checkpoints are
-            // recovered together.
-            if (request.getCommittable().getVersion() == 1) {
-                commitLegacyTransaction(request);
+            PulsarCommittable committable = request.getCommittable();
+            if (committable.getVersion() == 1) {
+                commitLegacyTransaction(request, client);
+                continue;
+            }
+            if (committable.getLatestPublishedMessages().isEmpty()) {
+                commitEmptyTransaction(request, client);
+                continue;
+            }
+            TransactionCoordinatorClientException commitFailure = null;
+            if (request.getNumberOfRetries() == 0
+                    && committable.getWriterRestoredCheckpointId() == restoredCheckpointId) {
+                try {
+                    client.commit(committable.getTxnID());
+                    continue;
+                } catch (TransactionCoordinatorClientException e) {
+                    if (e instanceof CoordinatorNotFoundException
+                            || e instanceof MetaStoreHandlerNotExistsException) {
+                        throw new FlinkRuntimeException(
+                                "Failed to commit transaction " + committable.getTxnID(), e);
+                    }
+                    commitFailure = e;
+                }
+            }
+            if (supportsTransactionState == null && versionFailure == null) {
+                try {
+                    supportsTransactionState = transactionAdmin().supportsTransactionState();
+                } catch (PulsarAdminException e) {
+                    versionFailure = e;
+                    LOG.warn(
+                            "Failed to determine the Pulsar broker version for this commit batch.",
+                            e);
+                }
+            }
+            if (versionFailure != null) {
+                retryOrFailQuery(request, "Unable to determine the broker version", versionFailure);
+            } else if (Boolean.TRUE.equals(supportsTransactionState)) {
+                commitCurrentTransaction(request, client, commitFailure);
+            } else if (commitFailure != null) {
+                handleLegacyError(request, committable.getTxnID(), committable, commitFailure);
             } else {
-                commitCurrentTransaction(request);
+                commitLegacyTransaction(request, client);
             }
         }
     }
 
-    private void commitCurrentTransaction(CommitRequest<PulsarCommittable> request)
-            throws PulsarClientException {
+    private void commitEmptyTransaction(
+            CommitRequest<PulsarCommittable> request, TransactionCoordinatorClient client) {
+        TxnID txnID = request.getCommittable().getTxnID();
+        // A transaction without output has no observable message state. Its outcome is irrelevant
+        // to the result, so a failure here must not make checkpoint recovery fail.
+        try {
+            client.commit(txnID);
+        } catch (Exception e) {
+            LOG.warn("Failed to commit empty transaction {}.", txnID, e);
+            request.signalAlreadyCommitted();
+        }
+    }
+
+    private void commitCurrentTransaction(
+            CommitRequest<PulsarCommittable> request,
+            TransactionCoordinatorClient client,
+            TransactionCoordinatorClientException commitFailure) {
         PulsarCommittable committable = request.getCommittable();
         TxnID txnID = committable.getTxnID();
         Map<String, MessageIdPojo> latestMessages = committable.getLatestPublishedMessages();
-        TransactionCoordinatorClient client = transactionCoordinatorClient();
-
-        // A transaction without output has no observable message state. Its outcome is irrelevant
-        // to the result, so a failure here must not make checkpoint recovery fail.
-        if (latestMessages.isEmpty()) {
-            try {
-                client.commit(txnID);
-            } catch (Exception e) {
-                LOG.warn("Failed to commit empty transaction {}.", txnID, e);
-                request.signalAlreadyCommitted();
-            }
-            return;
-        }
-
         PulsarAdminException lastQueryFailure = null;
         for (Map.Entry<String, MessageIdPojo> entry : latestMessages.entrySet()) {
             String topic = entry.getKey();
@@ -141,6 +187,11 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             }
 
             if (state == TransactionState.UNCOMMITTED) {
+                if (commitFailure != null) {
+                    // This attempt already sent a commit. Recheck before resending on the retry.
+                    handleCurrentTransactionError(request, txnID, commitFailure);
+                    return;
+                }
                 try {
                     client.commit(txnID);
                 } catch (Exception e) {
@@ -153,15 +204,24 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             return;
         }
 
+        retryOrFailQuery(request, "Unable to query messages", lastQueryFailure);
+    }
+
+    private void retryOrFailQuery(
+            CommitRequest<PulsarCommittable> request, String message, PulsarAdminException cause) {
         int maxRecommitTimes = sinkConfiguration.getMaxRecommitTimes();
         if (request.getNumberOfRetries() < maxRecommitTimes) {
             request.retryLater();
         } else {
+            PulsarCommittable committable = request.getCommittable();
             throw new FlinkRuntimeException(
                     String.format(
-                            "Unable to query messages for transaction %s after %d retries: %s",
-                            txnID, maxRecommitTimes, latestMessages),
-                    lastQueryFailure);
+                            "%s for transaction %s after %d retries: %s",
+                            message,
+                            committable.getTxnID(),
+                            maxRecommitTimes,
+                            committable.getLatestPublishedMessages()),
+                    cause);
         }
     }
 
@@ -190,9 +250,8 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                 e);
     }
 
-    private void commitLegacyTransaction(CommitRequest<PulsarCommittable> request)
-            throws PulsarClientException {
-        TransactionCoordinatorClient client = transactionCoordinatorClient();
+    private void commitLegacyTransaction(
+            CommitRequest<PulsarCommittable> request, TransactionCoordinatorClient client) {
         PulsarCommittable committable = request.getCommittable();
         TxnID txnID = committable.getTxnID();
         LOG.debug("Start committing the Pulsar transaction {}", txnID);
@@ -264,22 +323,10 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             throws PulsarClientException {
         if (coordinatorClient == null) {
             PulsarClient client = createClient(sinkConfiguration);
-            PulsarTransactionAdmin admin = null;
             try {
-                admin = new PulsarTransactionAdmin(sinkConfiguration);
-                TransactionCoordinatorClient coordinator = getTcClient(client);
-
+                this.coordinatorClient = getTcClient(client);
                 this.pulsarClient = client;
-                this.pulsarAdmin = admin;
-                this.coordinatorClient = coordinator;
-            } catch (PulsarClientException | RuntimeException e) {
-                if (admin != null) {
-                    try {
-                        admin.close();
-                    } catch (RuntimeException closeException) {
-                        e.addSuppressed(closeException);
-                    }
-                }
+            } catch (RuntimeException e) {
                 try {
                     client.close();
                 } catch (Exception closeException) {
@@ -290,6 +337,13 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
         }
 
         return coordinatorClient;
+    }
+
+    private PulsarTransactionAdmin transactionAdmin() throws PulsarClientException {
+        if (pulsarAdmin == null) {
+            pulsarAdmin = new PulsarTransactionAdmin(sinkConfiguration);
+        }
+        return pulsarAdmin;
     }
 
     @Override
