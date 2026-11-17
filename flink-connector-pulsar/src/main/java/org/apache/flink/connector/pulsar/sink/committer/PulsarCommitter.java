@@ -61,7 +61,6 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     private static final Logger LOG = LoggerFactory.getLogger(PulsarCommitter.class);
 
     private final SinkConfiguration sinkConfiguration;
-    private final long restoredCheckpointId;
 
     private PulsarClient pulsarClient;
     private PulsarTransactionAdmin pulsarAdmin;
@@ -70,12 +69,6 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     public PulsarCommitter(
             SinkConfiguration sinkConfiguration, CommitterInitContext committerInitContext) {
         this.sinkConfiguration = checkNotNull(sinkConfiguration);
-        this.restoredCheckpointId =
-                committerInitContext == null
-                        ? PulsarCommittable.NO_RESTORED_CHECKPOINT
-                        : committerInitContext
-                                .getRestoredCheckpointId()
-                                .orElse(PulsarCommittable.NO_RESTORED_CHECKPOINT);
     }
 
     @Override
@@ -101,17 +94,23 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                 continue;
             }
             TransactionCoordinatorClientException commitFailure = null;
-            if (request.getNumberOfRetries() == 0
-                    && committable.getWriterRestoredCheckpointId() == restoredCheckpointId) {
+            if (request.getNumberOfRetries() == 0) {
                 try {
                     client.commit(committable.getTxnID());
                     continue;
+                } catch (CoordinatorNotFoundException | MetaStoreHandlerNotExistsException e) {
+                    throw new FlinkRuntimeException(
+                            "Failed to commit transaction " + committable.getTxnID(), e);
                 } catch (TransactionCoordinatorClientException e) {
-                    if (e instanceof CoordinatorNotFoundException
-                            || e instanceof MetaStoreHandlerNotExistsException) {
-                        throw new FlinkRuntimeException(
-                                "Failed to commit transaction " + committable.getTxnID(), e);
+                    if (sinkConfiguration.getMaxRecommitTimes() > 0) {
+                        LOG.warn(
+                                "Commit of transaction {} failed; checking its state on retry.",
+                                committable.getTxnID(),
+                                e);
+                        request.retryLater();
+                        continue;
                     }
+                    // With retries disabled, this is the last chance to confirm a lost response.
                     commitFailure = e;
                 }
             }
@@ -188,7 +187,7 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
 
             if (state == TransactionState.UNCOMMITTED) {
                 if (commitFailure != null) {
-                    // This attempt already sent a commit. Recheck before resending on the retry.
+                    // The initial commit already failed and retries are disabled.
                     handleCurrentTransactionError(request, txnID, commitFailure);
                     return;
                 }

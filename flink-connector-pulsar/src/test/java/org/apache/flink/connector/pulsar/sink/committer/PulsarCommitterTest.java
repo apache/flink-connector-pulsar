@@ -48,7 +48,6 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.OptionalLong;
 import java.util.stream.Stream;
 
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_ADMIN_URL;
@@ -90,39 +89,34 @@ class PulsarCommitterTest {
     @Test
     void successfulFreshCommitSkipsAdmin() throws Exception {
         PulsarCommitter committer = committer();
-        committer.commit(
-                Collections.singletonList(
-                        request(writerOutput(TXN_ID, PulsarCommittable.NO_RESTORED_CHECKPOINT))));
+        committer.commit(Collections.singletonList(request()));
         verify(coordinatorClient).commit(TXN_ID);
         verifyNoInteractions(pulsarAdmin);
     }
 
     @Test
-    void distinguishesNewOutputFromRestoredStateAndReplayedWriterResults() throws Exception {
-        PulsarCommitter committer = committer(1, OptionalLong.of(12L));
-        PulsarWriterResultSerializer edge = new PulsarWriterResultSerializer();
-        PulsarCommittableSerializer state = new PulsarCommittableSerializer();
-        PulsarCommittable previous = writerOutput(TXN_ID, 9);
-        CommitRequest<PulsarCommittable> replayed =
-                request(edge.deserialize(edge.getVersion(), edge.serialize(previous)));
-        CommitRequest<PulsarCommittable> oldFormat =
-                request(edge.deserialize(state.getVersion(), state.serialize(previous)));
-        CommitRequest<PulsarCommittable> restored = restoredRequest(previous);
-        TxnID newId = new TxnID(3L, 4L);
-        PulsarCommittable fresh = writerOutput(newId, 12);
-        CommitRequest<PulsarCommittable> current =
-                request(edge.deserialize(edge.getVersion(), edge.serialize(fresh)));
+    void verifiesPreviouslyCommittedCheckpointOnlyOnRetry() throws Exception {
+        PulsarCommitter committer = committer(1);
+        PulsarCommittableSerializer serializer = new PulsarCommittableSerializer();
+        byte[] checkpoint = serializer.serialize(committable(TXN_ID));
+        CommitRequest<PulsarCommittable> restored =
+                request(serializer.deserialize(serializer.getVersion(), checkpoint));
+        doThrow(new TransactionNotFoundException("transaction already committed"))
+                .when(coordinatorClient)
+                .commit(TXN_ID);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
 
-        committer.commit(Arrays.asList(replayed, current, oldFormat, restored));
+        committer.commit(Collections.singletonList(restored));
+        verify(restored).retryLater();
+        verifyNoInteractions(pulsarAdmin);
 
-        verify(coordinatorClient).commit(newId);
-        verify(coordinatorClient, never()).commit(TXN_ID);
+        when(restored.getNumberOfRetries()).thenReturn(1);
+        committer.commit(Collections.singletonList(restored));
+
         verify(pulsarAdmin).supportsTransactionState();
-        verify(pulsarAdmin, times(3)).getTransactionState(TOPIC, 10L, 20L);
-        verify(replayed).signalAlreadyCommitted();
-        verify(oldFormat).signalAlreadyCommitted();
+        verify(pulsarAdmin).getTransactionState(TOPIC, 10L, 20L);
         verify(restored).signalAlreadyCommitted();
+        verify(coordinatorClient).commit(TXN_ID);
     }
 
     @ParameterizedTest
@@ -130,8 +124,7 @@ class PulsarCommitterTest {
     void verifiesAnAmbiguousFirstCommitEvenWithNoRetries(
             TransactionCoordinatorClientException failure) throws Exception {
         PulsarCommitter committer = committer(0);
-        CommitRequest<PulsarCommittable> first =
-                request(writerOutput(TXN_ID, PulsarCommittable.NO_RESTORED_CHECKPOINT));
+        CommitRequest<PulsarCommittable> first = request();
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
 
@@ -148,8 +141,7 @@ class PulsarCommitterTest {
     @Test
     void rechecksBeforeRetryingAnUnconfirmedFirstCommit() throws Exception {
         PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> first =
-                request(writerOutput(TXN_ID, PulsarCommittable.NO_RESTORED_CHECKPOINT));
+        CommitRequest<PulsarCommittable> first = request();
         doThrow(new TransactionCoordinatorClientException("response lost"))
                 .doNothing()
                 .when(coordinatorClient)
@@ -158,6 +150,7 @@ class PulsarCommitterTest {
 
         committer.commit(Collections.singletonList(first));
         verify(first).retryLater();
+        verifyNoInteractions(pulsarAdmin);
         when(first.getNumberOfRetries()).thenReturn(1);
         committer.commit(Collections.singletonList(first));
 
@@ -165,16 +158,13 @@ class PulsarCommitterTest {
         order.verify(coordinatorClient).commit(TXN_ID);
         order.verify(pulsarAdmin).supportsTransactionState();
         order.verify(pulsarAdmin).getTransactionState(TOPIC, 10L, 20L);
-        order.verify(pulsarAdmin).supportsTransactionState();
-        order.verify(pulsarAdmin).getTransactionState(TOPIC, 10L, 20L);
         order.verify(coordinatorClient).commit(TXN_ID);
     }
 
     @Test
     void handlesOriginalCommitFailureOnOldBrokerWithoutSendingASecondCommit() throws Exception {
-        PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> first =
-                request(writerOutput(TXN_ID, PulsarCommittable.NO_RESTORED_CHECKPOINT));
+        PulsarCommitter committer = committer(0);
+        CommitRequest<PulsarCommittable> first = request();
         TransactionNotFoundException failure = new TransactionNotFoundException("not found");
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
         when(pulsarAdmin.supportsTransactionState()).thenReturn(false);
@@ -192,7 +182,7 @@ class PulsarCommitterTest {
         PulsarCommitter committer = committer();
         CommitRequest<PulsarCommittable> first = request();
         TxnID secondId = new TxnID(3L, 4L);
-        CommitRequest<PulsarCommittable> second = request(secondId);
+        CommitRequest<PulsarCommittable> second = request(committable(secondId));
         when(pulsarAdmin.supportsTransactionState()).thenReturn(false);
         when(second.getNumberOfRetries()).thenReturn(retries);
         TransactionNotFoundException failure = new TransactionNotFoundException("already ended");
@@ -200,13 +190,14 @@ class PulsarCommitterTest {
 
         committer.commit(Arrays.asList(first, second));
 
-        verify(pulsarAdmin).supportsTransactionState();
         verify(pulsarAdmin, never()).getTransactionState(any(), anyLong(), anyLong());
         verify(coordinatorClient).commit(TXN_ID);
         verify(coordinatorClient).commit(secondId);
         if (retries == 0) {
-            verify(second).signalFailedWithKnownReason(failure);
+            verify(second).retryLater();
+            verifyNoInteractions(pulsarAdmin);
         } else {
+            verify(pulsarAdmin).supportsTransactionState();
             verify(second).signalAlreadyCommitted();
         }
     }
@@ -216,9 +207,9 @@ class PulsarCommitterTest {
         PulsarCommitter committer = committer();
         when(pulsarAdmin.supportsTransactionState()).thenReturn(false, true);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
-        committer.commit(Collections.singletonList(request()));
+        committer.commit(Collections.singletonList(request(1)));
 
-        CommitRequest<PulsarCommittable> restored = request();
+        CommitRequest<PulsarCommittable> restored = request(1);
         committer.commit(Collections.singletonList(restored));
 
         verify(coordinatorClient, times(1)).commit(TXN_ID);
@@ -228,18 +219,19 @@ class PulsarCommitterTest {
 
     @Test
     void retriesFailedVersionLookupWithoutDowngrading() throws Exception {
-        PulsarCommitter committer = committer(1);
+        PulsarCommitter committer = committer(2);
         PulsarAdminException failure = new PulsarAdminException("version endpoint unavailable");
         when(pulsarAdmin.supportsTransactionState()).thenThrow(failure);
-        CommitRequest<PulsarCommittable> first = request();
-        CommitRequest<PulsarCommittable> second = request(new TxnID(3L, 4L));
+        CommitRequest<PulsarCommittable> first = request(1);
+        CommitRequest<PulsarCommittable> second = request(committable(new TxnID(3L, 4L)));
+        when(second.getNumberOfRetries()).thenReturn(1);
 
         committer.commit(Arrays.asList(first, second));
 
         verify(pulsarAdmin).supportsTransactionState();
         verify(first).retryLater();
         verify(second).retryLater();
-        when(first.getNumberOfRetries()).thenReturn(1);
+        when(first.getNumberOfRetries()).thenReturn(2);
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(first)))
                 .isInstanceOf(FlinkRuntimeException.class)
                 .hasMessageContaining("broker version")
@@ -252,7 +244,7 @@ class PulsarCommitterTest {
     @Test
     void commitsUncommittedTransaction() throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> request = request();
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
 
         committer.commit(Collections.singletonList(request));
@@ -264,7 +256,7 @@ class PulsarCommitterTest {
     @Test
     void marksCommittedTransactionAsAlreadyCommitted() throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> request = request();
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
 
         committer.commit(Collections.singletonList(request));
@@ -276,7 +268,7 @@ class PulsarCommitterTest {
     @Test
     void failsAbortedTransaction() throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> request = request();
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(ABORTED);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
@@ -290,7 +282,7 @@ class PulsarCommitterTest {
     @Test
     void retriesWhenAdminCannotQueryMessage() throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> request = request();
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
                 .thenThrow(new PulsarAdminException("unavailable"));
 
@@ -304,8 +296,7 @@ class PulsarCommitterTest {
     void retriesCurrentTransactionStateErrors(
             TransactionCoordinatorClientException failure, int retries) throws Exception {
         PulsarCommitter committer = committer(2);
-        CommitRequest<PulsarCommittable> request = request();
-        when(request.getNumberOfRetries()).thenReturn(retries);
+        CommitRequest<PulsarCommittable> request = request(retries);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -321,8 +312,8 @@ class PulsarCommitterTest {
     @MethodSource("transactionStateErrors")
     void failsIfTransactionAbortsBetweenLookupAndCommit(
             TransactionCoordinatorClientException failure) throws Exception {
-        PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> request = request();
+        PulsarCommitter committer = committer(2);
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED, ABORTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -330,7 +321,7 @@ class PulsarCommitterTest {
         verify(request).retryLater();
         verify(request, never()).signalAlreadyCommitted();
 
-        when(request.getNumberOfRetries()).thenReturn(1);
+        when(request.getNumberOfRetries()).thenReturn(2);
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
                 .isInstanceOf(FlinkRuntimeException.class)
                 .hasMessageContaining("was aborted");
@@ -345,8 +336,8 @@ class PulsarCommitterTest {
     @MethodSource("transactionStateErrors")
     void confirmsCommittedTransactionAtRetryLimit(TransactionCoordinatorClientException failure)
             throws Exception {
-        PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> request = request();
+        PulsarCommitter committer = committer(2);
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED, COMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -354,7 +345,7 @@ class PulsarCommitterTest {
         verify(request).retryLater();
         verify(request, never()).signalAlreadyCommitted();
 
-        when(request.getNumberOfRetries()).thenReturn(1);
+        when(request.getNumberOfRetries()).thenReturn(2);
         committer.commit(Collections.singletonList(request));
 
         verify(request).signalAlreadyCommitted();
@@ -369,13 +360,13 @@ class PulsarCommitterTest {
     @MethodSource("transactionStateErrors")
     void recommitsOnlyAfterRecheckingUncommittedMessage(
             TransactionCoordinatorClientException failure) throws Exception {
-        PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> request = request();
+        PulsarCommitter committer = committer(2);
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).doNothing().when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
-        when(request.getNumberOfRetries()).thenReturn(1);
+        when(request.getNumberOfRetries()).thenReturn(2);
         committer.commit(Collections.singletonList(request));
 
         verify(request, times(1)).retryLater();
@@ -392,8 +383,7 @@ class PulsarCommitterTest {
             TransactionCoordinatorClientException failure, int maxRetries, int retries)
             throws Exception {
         PulsarCommitter committer = committer(maxRetries);
-        CommitRequest<PulsarCommittable> request = request();
-        when(request.getNumberOfRetries()).thenReturn(retries);
+        CommitRequest<PulsarCommittable> request = request(retries);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -407,21 +397,22 @@ class PulsarCommitterTest {
         verify(request, never()).signalAlreadyCommitted();
         verify(request, never()).signalFailedWithKnownReason(any());
         verify(pulsarAdmin).getTransactionState(TOPIC, 10L, 20L);
+        verify(coordinatorClient).commit(TXN_ID);
     }
 
     @ParameterizedTest
     @MethodSource("transactionStateErrors")
     void failsWhenAdminCannotVerifyAfterStateError(TransactionCoordinatorClientException failure)
             throws Exception {
-        PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> request = request();
+        PulsarCommitter committer = committer(2);
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
                 .thenReturn(UNCOMMITTED)
                 .thenThrow(new PulsarAdminException("unavailable"));
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
-        when(request.getNumberOfRetries()).thenReturn(1);
+        when(request.getNumberOfRetries()).thenReturn(2);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
                 .isInstanceOf(FlinkRuntimeException.class)
@@ -436,8 +427,8 @@ class PulsarCommitterTest {
     @MethodSource("transactionStateErrors")
     void failsWhenMessageIsNotFoundDuringReverification(
             TransactionCoordinatorClientException failure) throws Exception {
-        PulsarCommitter committer = committer(1);
-        CommitRequest<PulsarCommittable> request = request();
+        PulsarCommitter committer = committer(2);
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L))
                 .thenReturn(UNCOMMITTED)
                 .thenThrow(
@@ -446,7 +437,7 @@ class PulsarCommitterTest {
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
         committer.commit(Collections.singletonList(request));
-        when(request.getNumberOfRetries()).thenReturn(1);
+        when(request.getNumberOfRetries()).thenReturn(2);
 
         assertThatThrownBy(() -> committer.commit(Collections.singletonList(request)))
                 .isInstanceOf(FlinkRuntimeException.class)
@@ -503,7 +494,7 @@ class PulsarCommitterTest {
     @MethodSource("nonRetryableCommitErrors")
     void failsNonRetryableCurrentTransactionErrors(Exception failure) throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> request = request();
+        CommitRequest<PulsarCommittable> request = request(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(UNCOMMITTED);
         doThrow(failure).when(coordinatorClient).commit(TXN_ID);
 
@@ -532,17 +523,18 @@ class PulsarCommitterTest {
     }
 
     @Test
-    void checksEachCurrentCommittableWhenRecoveringMultipleCheckpoints() throws Exception {
+    void checksEachRetriedCommittableInTheBatch() throws Exception {
         PulsarCommitter committer = committer();
-        CommitRequest<PulsarCommittable> first = request();
+        CommitRequest<PulsarCommittable> first = request(1);
         TxnID secondTxnId = new TxnID(3L, 4L);
         MessageIdPojo secondMessageId = new MessageIdPojo(11L, 21L, 1, 0, -1);
         CommitRequest<PulsarCommittable> second =
-                restoredRequest(
+                request(
                         new PulsarCommittable(
                                 secondTxnId,
                                 Collections.singletonMap(TOPIC, secondMessageId),
                                 PulsarCommittableSerializer.CURRENT_VERSION));
+        when(second.getNumberOfRetries()).thenReturn(1);
         when(pulsarAdmin.getTransactionState(TOPIC, 10L, 20L)).thenReturn(COMMITTED);
         when(pulsarAdmin.getTransactionState(TOPIC, 11L, 21L)).thenReturn(COMMITTED);
 
@@ -644,17 +636,11 @@ class PulsarCommitterTest {
     }
 
     private PulsarCommitter committer(int maxRecommitTimes) throws Exception {
-        return committer(maxRecommitTimes, OptionalLong.empty());
-    }
-
-    private PulsarCommitter committer(int maxRecommitTimes, OptionalLong restorePoint)
-            throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(PULSAR_ADMIN_URL, "http://localhost:8080");
         configuration.set(PULSAR_SERVICE_URL, "pulsar://localhost:6650");
         configuration.set(PULSAR_MAX_RECOMMIT_TIMES, maxRecommitTimes);
         CommitterInitContext context = mock(CommitterInitContext.class);
-        when(context.getRestoredCheckpointId()).thenReturn(restorePoint);
         PulsarCommitter committer =
                 new PulsarCommitter(new SinkConfiguration(configuration), context);
         setField(committer, "pulsarAdmin", pulsarAdmin);
@@ -690,26 +676,21 @@ class PulsarCommitterTest {
                 new RuntimeException("unexpected commit failure"));
     }
 
-    private CommitRequest<PulsarCommittable> request() throws IOException {
-        return request(TXN_ID);
+    private CommitRequest<PulsarCommittable> request() {
+        return request(committable(TXN_ID));
     }
 
-    private CommitRequest<PulsarCommittable> request(TxnID txnId) throws IOException {
-        return restoredRequest(writerOutput(txnId, PulsarCommittable.NO_RESTORED_CHECKPOINT));
+    private CommitRequest<PulsarCommittable> request(int retries) {
+        CommitRequest<PulsarCommittable> request = request();
+        when(request.getNumberOfRetries()).thenReturn(retries);
+        return request;
     }
 
-    private CommitRequest<PulsarCommittable> restoredRequest(PulsarCommittable value)
-            throws IOException {
-        PulsarCommittableSerializer state = new PulsarCommittableSerializer();
-        return request(state.deserialize(state.getVersion(), state.serialize(value)));
-    }
-
-    private PulsarCommittable writerOutput(TxnID id, long restorePoint) {
+    private PulsarCommittable committable(TxnID id) {
         return new PulsarCommittable(
                 id,
                 Collections.singletonMap(TOPIC, MESSAGE_ID),
-                PulsarCommittableSerializer.CURRENT_VERSION,
-                restorePoint);
+                PulsarCommittableSerializer.CURRENT_VERSION);
     }
 
     private PulsarCommittable legacyCommittable(TxnID txnId) {

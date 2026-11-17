@@ -718,13 +718,14 @@ The following properties are **required** for a PulsarSink:
 For `DeliveryGuarantee.EXACTLY_ONCE`, the Pulsar service HTTP URL (admin URL) must also be configured
 using `setAdminUrl(String)` for transaction-state verification. It is optional for `NONE` and `AT_LEAST_ONCE`.
 
-The sink commits a newly written transaction directly through the transaction coordinator.
-A successful commit requires no Admin HTTP request. If the outcome is uncertain, or the sink is
-recovering a transaction with checkpointed message IDs, it checks the broker version. On Pulsar
-4.0.14 and later 4.0.x releases, and on Pulsar 4.2.5 and later releases, the sink checks the
-transaction state before retrying a commit. It skips an already committed transaction and fails the
-task for a confirmed abort. Earlier brokers, including 4.1.x, use the original coordinator retry
-behavior. Failed lookups are retried up to `pulsar.sink.maxRecommitTimes`.
+On the first attempt, the sink commits the transaction directly through the transaction coordinator,
+including after checkpoint recovery. If the commit succeeds, it makes no Admin HTTP request.
+If the outcome is uncertain and the checkpoint contains message IDs, the sink checks the broker
+version on the next retry. With `pulsar.sink.maxRecommitTimes` set to zero, it checks immediately.
+On Pulsar 4.0.14 and later 4.0.x releases, and on Pulsar 4.2.5 and later releases, the sink uses
+the message to verify the transaction state. It skips an already committed transaction, fails the
+task for a confirmed abort, and only resends the commit for an uncommitted transaction when a retry
+is available. Earlier brokers, including 4.1.x, use the original coordinator retry behavior.
 
 It is recommended to set the producer name in Pulsar Source by `setProducerName(String)`.
 This sets a unique name for the Flink connector in the Pulsar statistic dashboard.
