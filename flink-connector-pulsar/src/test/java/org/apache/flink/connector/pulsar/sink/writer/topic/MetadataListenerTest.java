@@ -42,16 +42,17 @@ class MetadataListenerTest extends PulsarTestSuiteBase {
 
     @Test
     void listenEmptyTopics() throws Exception {
-        MetadataListener listener = new MetadataListener();
-        SinkConfiguration configuration = sinkConfiguration(Duration.ofMinutes(5).toMillis());
-        TestProcessingTimeService timeService = new TestProcessingTimeService();
+        try (MetadataListener listener = new MetadataListener()) {
+            SinkConfiguration configuration = sinkConfiguration(Duration.ofMinutes(5).toMillis());
+            TestProcessingTimeService timeService = new TestProcessingTimeService();
 
-        List<TopicPartition> partitions = listener.availablePartitions();
-        assertThat(partitions).isEmpty();
+            List<TopicPartition> partitions = listener.availablePartitions();
+            assertThat(partitions).isEmpty();
 
-        listener.open(configuration, timeService);
-        partitions = listener.availablePartitions();
-        assertThat(partitions).isEmpty();
+            listener.open(configuration, timeService);
+            partitions = listener.availablePartitions();
+            assertThat(partitions).isEmpty();
+        }
     }
 
     @Test
@@ -62,20 +63,21 @@ class MetadataListenerTest extends PulsarTestSuiteBase {
         List<String> partitionNames =
                 desiredPartitions.stream().map(TopicPartition::getFullTopicName).collect(toList());
 
-        MetadataListener listener = new MetadataListener(partitionNames);
-        long interval = Duration.ofMinutes(15).toMillis();
-        SinkConfiguration configuration = sinkConfiguration(interval);
-        TestProcessingTimeService timeService = new TestProcessingTimeService();
+        try (MetadataListener listener = new MetadataListener(partitionNames)) {
+            long interval = Duration.ofMinutes(15).toMillis();
+            SinkConfiguration configuration = sinkConfiguration(interval);
+            TestProcessingTimeService timeService = new TestProcessingTimeService();
 
-        listener.open(configuration, timeService);
-        List<TopicPartition> partitions = listener.availablePartitions();
-        assertThat(partitions).isEqualTo(desiredPartitions);
+            listener.open(configuration, timeService);
+            List<TopicPartition> partitions = listener.availablePartitions();
+            assertThat(partitions).isEqualTo(desiredPartitions);
 
-        operator().increaseTopicPartitions(topic, 12);
-        listener.refreshTopicMetadata(topic);
-        timeService.advance(interval);
-        partitions = listener.availablePartitions();
-        assertThat(partitions).isEqualTo(desiredPartitions);
+            operator().increaseTopicPartitions(topic, 12);
+            listener.refreshTopicMetadata(topic);
+            timeService.advance(interval);
+            partitions = listener.availablePartitions();
+            assertThat(partitions).isEqualTo(desiredPartitions);
+        }
     }
 
     @Test
@@ -83,19 +85,20 @@ class MetadataListenerTest extends PulsarTestSuiteBase {
         String topic = randomAlphabetic(10);
         operator().createTopic(topic, 8);
 
-        MetadataListener listener = new MetadataListener(singletonList(topic));
-        SinkConfiguration configuration = sinkConfiguration(Duration.ofMinutes(10).toMillis());
-        TestProcessingTimeService timeService = new TestProcessingTimeService();
+        try (MetadataListener listener = new MetadataListener(singletonList(topic))) {
+            SinkConfiguration configuration = sinkConfiguration(Duration.ofMinutes(10).toMillis());
+            TestProcessingTimeService timeService = new TestProcessingTimeService();
 
-        List<TopicPartition> partitions = listener.availablePartitions();
-        assertThat(partitions).isEmpty();
+            List<TopicPartition> partitions = listener.availablePartitions();
+            assertThat(partitions).isEmpty();
 
-        listener.open(configuration, timeService);
-        partitions = listener.availablePartitions();
+            listener.open(configuration, timeService);
+            partitions = listener.availablePartitions();
 
-        List<TopicPartition> desiredPartitions = topicPartitions(topic, 8);
+            List<TopicPartition> desiredPartitions = topicPartitions(topic, 8);
 
-        assertThat(partitions).hasSize(8).isEqualTo(desiredPartitions);
+            assertThat(partitions).hasSize(8).isEqualTo(desiredPartitions);
+        }
     }
 
     @Test
@@ -105,25 +108,26 @@ class MetadataListenerTest extends PulsarTestSuiteBase {
 
         long interval = Duration.ofMinutes(20).toMillis();
 
-        MetadataListener listener = new MetadataListener(singletonList(topic));
-        SinkConfiguration configuration = sinkConfiguration(interval);
-        TestProcessingTimeService timeService = new TestProcessingTimeService();
-        timeService.setCurrentTime(System.currentTimeMillis());
+        try (MetadataListener listener = new MetadataListener(singletonList(topic))) {
+            SinkConfiguration configuration = sinkConfiguration(interval);
+            TestProcessingTimeService timeService = new TestProcessingTimeService();
+            timeService.setCurrentTime(System.currentTimeMillis());
 
-        listener.open(configuration, timeService);
-        List<TopicPartition> partitions = listener.availablePartitions();
-        List<TopicPartition> desiredPartitions = topicPartitions(topic, 8);
+            listener.open(configuration, timeService);
+            List<TopicPartition> partitions = listener.availablePartitions();
+            List<TopicPartition> desiredPartitions = topicPartitions(topic, 8);
 
-        assertThat(partitions).isEqualTo(desiredPartitions);
+            assertThat(partitions).isEqualTo(desiredPartitions);
 
-        // Increase topic partitions and trigger the metadata update logic.
-        operator().increaseTopicPartitions(topic, 16);
-        listener.refreshTopicMetadata(topic);
-        timeService.advance(interval);
+            // Increase topic partitions and trigger the metadata update logic.
+            operator().increaseTopicPartitions(topic, 16);
+            listener.refreshTopicMetadata(topic);
+            timeService.advance(interval);
 
-        partitions = listener.availablePartitions();
-        desiredPartitions = topicPartitions(topic, 16);
-        assertThat(partitions).isEqualTo(desiredPartitions);
+            partitions = listener.availablePartitions();
+            desiredPartitions = topicPartitions(topic, 16);
+            assertThat(partitions).isEqualTo(desiredPartitions);
+        }
     }
 
     @Test
@@ -132,14 +136,15 @@ class MetadataListenerTest extends PulsarTestSuiteBase {
         operator().createTopic(topic, 0);
         List<TopicPartition> nonPartitionTopic = singletonList(new TopicPartition(topic));
 
-        MetadataListener listener = new MetadataListener(singletonList(topicName(topic)));
-        long interval = Duration.ofMinutes(15).toMillis();
-        SinkConfiguration configuration = sinkConfiguration(interval);
-        TestProcessingTimeService timeService = new TestProcessingTimeService();
+        try (MetadataListener listener = new MetadataListener(singletonList(topicName(topic)))) {
+            long interval = Duration.ofMinutes(15).toMillis();
+            SinkConfiguration configuration = sinkConfiguration(interval);
+            TestProcessingTimeService timeService = new TestProcessingTimeService();
 
-        listener.open(configuration, timeService);
-        List<TopicPartition> partitions = listener.availablePartitions();
-        assertThat(partitions).isEqualTo(nonPartitionTopic);
+            listener.open(configuration, timeService);
+            List<TopicPartition> partitions = listener.availablePartitions();
+            assertThat(partitions).isEqualTo(nonPartitionTopic);
+        }
     }
 
     private List<TopicPartition> topicPartitions(String topic, int partitionSize) {

@@ -133,7 +133,9 @@ class ProducerRegisterTest extends PulsarTestSuiteBase {
         SinkConfiguration sinkConfiguration = new SinkConfiguration(configuration);
         try (ProducerRegister register =
                 new ProducerRegister(
-                        sinkConfiguration, PulsarCrypto.disabled(), createSinkWriterMetricGroup())) {
+                        sinkConfiguration,
+                        PulsarCrypto.disabled(),
+                        createSinkWriterMetricGroup())) {
 
             long message = ThreadLocalRandom.current().nextLong();
             TypedMessageBuilderImpl<Object> builder =

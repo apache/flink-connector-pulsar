@@ -217,15 +217,16 @@ class PulsarWriterTest extends PulsarTestSuiteBase {
         FixedMessageDelayer<String> delayer = MessageDelayer.never();
         MockInitContext initContext = new MockInitContext();
 
-        try (PulsarWriter<String> writer =
-                new PulsarWriter<>(
-                        configuration,
-                        schema,
-                        listener,
-                        router,
-                        delayer,
-                        PulsarCrypto.disabled(),
-                        initContext)) {
+        try (MetadataListener metadataListener = listener;
+                PulsarWriter<String> writer =
+                        new PulsarWriter<>(
+                                configuration,
+                                schema,
+                                metadataListener,
+                                router,
+                                delayer,
+                                PulsarCrypto.disabled(),
+                                initContext)) {
 
             writer.flush(false);
             writer.prepareCommit();
@@ -242,7 +243,9 @@ class PulsarWriterTest extends PulsarTestSuiteBase {
             } else {
                 assertThat(committables).hasSize(1);
                 PulsarCommittable committable =
-                        committables.stream().findFirst().orElseThrow(IllegalArgumentException::new);
+                        committables.stream()
+                                .findFirst()
+                                .orElseThrow(IllegalArgumentException::new);
                 assertThat(committable.getLatestPublishedMessages()).hasSize(1);
                 TransactionCoordinatorClient coordinatorClient = operator().coordinatorClient();
                 coordinatorClient.commit(committable.getTxnID());
