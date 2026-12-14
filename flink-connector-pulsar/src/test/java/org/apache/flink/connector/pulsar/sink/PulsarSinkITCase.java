@@ -130,6 +130,9 @@ class PulsarSinkITCase {
                             Duration.ofMinutes(5));
             PulsarSink<String> sink =
                     PulsarSink.builder()
+                            // A successful first commit must work with an unreachable admin
+                            // endpoint.
+                            .setAdminUrl("http://127.0.0.1:1")
                             .setServiceUrl(operator().serviceUrl())
                             .setDeliveryGuarantee(guarantee)
                             .setTopics(topic)
@@ -139,6 +142,10 @@ class PulsarSinkITCase {
             StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 
             env.setParallelism(PARALLELISM);
+            if (guarantee == DeliveryGuarantee.EXACTLY_ONCE) {
+                // Exercise serialization between the writer and committer.
+                env.disableOperatorChaining();
+            }
             if (guarantee != DeliveryGuarantee.NONE) {
                 env.enableCheckpointing(500L);
             }

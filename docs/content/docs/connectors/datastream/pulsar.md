@@ -72,7 +72,6 @@ env.fromSource(source, WatermarkStrategy.noWatermarks(), "Pulsar Source");
 ```python
 pulsar_source = PulsarSource.builder() \
     .set_service_url('pulsar://localhost:6650') \
-    .set_admin_url('http://localhost:8080') \
     .set_start_cursor(StartCursor.earliest()) \
     .set_topics("my-topic") \
     .set_deserialization_schema(SimpleStringSchema()) \
@@ -87,15 +86,16 @@ env.from_source(source=pulsar_source,
 {{< /tab >}}
 {{< /tabs >}}
 
-The following properties are **required** for building a PulsarSource:
+The following properties are **required** for a PulsarSource:
 
 - Pulsar service URL, configured by `setServiceUrl(String)`
-- Pulsar service HTTP URL (also known as admin URL), configured by `setAdminUrl(String)`
 - Pulsar subscription name, configured by `setSubscriptionName(String)`
 - Topics / partitions to subscribe, see the following
   [topic-partition subscription](#topic-partition-subscription) for more details.
 - Deserializer to parse Pulsar messages, see the following
   [deserializer](#deserializer) for more details.
+
+The admin URL is optional for PulsarSource; the source does not use the admin endpoint.
 
 It is recommended to set the consumer name in Pulsar Source by `setConsumerName(String)`.
 This sets a unique name for the Flink connector in the Pulsar statistic dashboard.
@@ -682,7 +682,6 @@ DataStream<String> stream = ...
 
 PulsarSink<String> sink = PulsarSink.builder()
     .setServiceUrl(serviceUrl)
-    .setAdminUrl(adminUrl)
     .setTopics("topic1")
     .setSerializationSchema(new SimpleStringSchema())
     .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
@@ -699,7 +698,6 @@ stream = ...
 
 pulsar_sink = PulsarSink.builder() \
     .set_service_url('pulsar://localhost:6650') \
-    .set_admin_url('http://localhost:8080') \
     .set_topics("topic1") \
     .set_serialization_schema(SimpleStringSchema()) \
     .set_delivery_guarantee(DeliveryGuarantee.AT_LEAST_ONCE) \
@@ -711,12 +709,23 @@ stream.sink_to(pulsar_sink)
 {{< /tab >}}
 {{< /tabs >}}
 
-The following properties are **required** for building PulsarSink:
+The following properties are **required** for a PulsarSink:
 
 - Pulsar service url, configured by `setServiceUrl(String)`
-- Pulsar service http url (aka. admin url), configured by `setAdminUrl(String)`
 - Topics / partitions to write, see [Producing to topics](#producing-to-topics) for more details.
 - Serializer to generate Pulsar messages, see [serializer](#serializer) for more details.
+
+For `DeliveryGuarantee.EXACTLY_ONCE`, the Pulsar service HTTP URL (admin URL) must also be configured
+using `setAdminUrl(String)` for transaction-state verification. It is optional for `NONE` and `AT_LEAST_ONCE`.
+
+On the first attempt, the sink commits the transaction directly through the transaction coordinator,
+including after checkpoint recovery. If the commit succeeds, it makes no Admin HTTP request.
+If the outcome is uncertain and the checkpoint contains message IDs, the sink checks the broker
+version on the next retry. With `pulsar.sink.maxRecommitTimes` set to zero, it checks immediately.
+On Pulsar 4.0.14 and later 4.0.x releases, and on Pulsar 4.2.5 and later releases, the sink uses
+the message to verify the transaction state. It skips an already committed transaction, fails the
+task for a confirmed abort, and only resends the commit for an uncommitted transaction when a retry
+is available. Earlier brokers, including 4.1.x, use the original coordinator retry behavior.
 
 It is recommended to set the producer name in Pulsar Source by `setProducerName(String)`.
 This sets a unique name for the Flink connector in the Pulsar statistic dashboard.
